@@ -1,0 +1,8 @@
+{
+  "exprs": [
+    "Sub(Div($close,Ref($close,20)),1.0)",
+    "TsStd(Sub(Div($close,Ref($close,1)),1.0),20)",
+    "Div($volume,TsMean($volume,20))"
+  ],
+  "weights": []
+}

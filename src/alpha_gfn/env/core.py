@@ -20,13 +20,15 @@ class GFNEnvCore(DiscreteEnv):
                  device: torch.device = torch.device('cuda:0'), 
                  mask_dropout_prob: float = 0.1,
                  ssl_weight: float = 0.1,
-                 nov_weight: float = 0.1):
+                 nov_weight: float = 0.1,
+                 pair: bool = False):
         self.pool = pool
         self.encoder = encoder
         self.mask_dropout_prob = mask_dropout_prob
         self.ssl_weight = ssl_weight
         self.nov_weight = nov_weight
         self.builder = ExpressionBuilder()
+        self.pair = pair
         
         self.beg_token = [BEG_TOKEN]
         self.operators = [OperatorToken(op) for op in OPERATORS]
@@ -36,21 +38,19 @@ class GFNEnvCore(DiscreteEnv):
         self.sep_token = [SEP_TOKEN]
         self.action_list: List[Token] = self.beg_token + self.operators + self.features + self.delta_times + self.constants + self.sep_token
         self.id_to_token_map = {i: token for i, token in enumerate(self.action_list)}
-        n_actions = len(self.action_list)
-        print(self.token_to_id_map)
-        s0 = torch.tensor([self.token_to_id_map[BEG_TOKEN]] + [-1] * (MAX_EXPR_LENGTH - 1), dtype=torch.long, device=device)
-        # Sink state: a special state that represents completed trajectories
-        # We use -2 to distinguish it from the padding value -1
-        sf = torch.full((MAX_EXPR_LENGTH,), self.token_to_id_map[SEP_TOKEN], dtype=torch.long, device=device)
-        preprocessor = IntegerPreprocessor(output_dim=MAX_EXPR_LENGTH)
+        n_actions = len(self.action_list) + int(pair)
+        width = 2 * MAX_EXPR_LENGTH if pair else MAX_EXPR_LENGTH
+        s0 = torch.tensor([self.token_to_id_map[BEG_TOKEN]] + [-1] * (width - 1), dtype=torch.long, device=device)
+        sf = torch.full_like(s0, n_actions - 1)
+        preprocessor = IntegerPreprocessor(output_dim=width)
         
         super().__init__(
             n_actions=n_actions,
             s0=s0,
             sf=sf,
-            state_shape=(MAX_EXPR_LENGTH,),
+            state_shape=(width,),
             dummy_action=torch.tensor([-1], dtype=torch.long, device=device),
-            exit_action=torch.tensor([self.token_to_id_map[SEP_TOKEN]], dtype=torch.long, device=device),
+            exit_action=torch.tensor([n_actions - 1], dtype=torch.long, device=device),
             device_str=str(device),
             preprocessor=preprocessor
         )
@@ -69,14 +69,15 @@ class GFNEnvCore(DiscreteEnv):
         
     def step(self, states: DiscreteStates, actions: Actions) -> torch.Tensor:
         next_states_tensor = states.tensor.clone()
-        for i, (state_tensor, action_id_tensor) in enumerate(zip(states.tensor, actions.tensor.squeeze(-1))):
-            action_id = action_id_tensor.item()
-            if self.id_to_token_map[action_id] == SEP_TOKEN: # Exit action - transition to sink state
+        for i, (state, action_id) in enumerate(zip(states.tensor.tolist(), actions.tensor[:, 0].tolist())):
+            if action_id == self.n_actions - 1:
                 next_states_tensor[i] = self.sf
-            else: # Not an exit action
-                non_padded_len = (state_tensor != -1).sum()
-                if non_padded_len < MAX_EXPR_LENGTH:
-                    next_states_tensor[i, non_padded_len] = action_id
+            elif self.id_to_token_map[action_id] == SEP_TOKEN:
+                next_states_tensor[i, MAX_EXPR_LENGTH] = self.token_to_id_map[BEG_TOKEN]
+            else:
+                offset = MAX_EXPR_LENGTH if self.pair and state[MAX_EXPR_LENGTH] >= 0 else 0
+                if -1 in state[offset:]:
+                    next_states_tensor[i, state.index(-1, offset)] = action_id
         return next_states_tensor
 
     def backward_step(self, states: DiscreteStates, actions: Actions) -> torch.Tensor:
@@ -85,13 +86,15 @@ class GFNEnvCore(DiscreteEnv):
 
     def update_masks(self, states: DiscreteStates):
         batch_masks = []
-        for state_tensor in states.tensor:
-            if torch.all(state_tensor == self.sf):  # This is a sink state
+        for state_tensor in states.tensor.tolist():
+            if state_tensor[0] != self.token_to_id_map[BEG_TOKEN]:
                 batch_masks.append([False] * self.n_actions)
                 continue
 
             builder = ExpressionBuilder()
-            token_ids = [tid.item() for tid in state_tensor if tid >= 0]
+            second = self.pair and state_tensor[MAX_EXPR_LENGTH] >= 0
+            offset = MAX_EXPR_LENGTH if second else 0
+            token_ids = [tid for tid in state_tensor[offset:offset + MAX_EXPR_LENGTH] if tid >= 0]
             for token_id in token_ids[1:]:
                 builder.add_token(self.id_to_token_map[token_id])
 
@@ -126,13 +129,15 @@ class GFNEnvCore(DiscreteEnv):
             # set True actions to False (except the last action which is SEP)
             true_indices = [i for i in range(len(valid_actions) - 1) if valid_actions[i]]  # Exclude last action
             if valid_actions[-1] == True:
-                if np.random.rand() < length_based_dropout_prob:
+                if np.random.rand() < length_based_dropout_prob or (self.pair and expr_length == MAX_EXPR_LENGTH):
                     for idx in true_indices:
                         valid_actions[idx] = False
                     #print(f"[Mask Debug] Expr length: {expr_length}, Masked all {len(true_indices)} actions")
             
 
             
+            if self.pair and not second:
+                valid_actions[-2:] = [valid_actions[-1], False]
             batch_masks.append(valid_actions)
         
         states.forward_masks = torch.tensor(batch_masks, dtype=torch.bool, device=self.device)

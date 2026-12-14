@@ -70,12 +70,13 @@ class StockData:
             return
         import qlib
         from qlib.config import REG_CN, REG_US
-        if 'us' in qlib_path:
+        from joblib import cpu_count
+        if 'us' in str(qlib_path).rstrip('/').split('/')[-1]:
             region = REG_US
         else:
             region = REG_CN
         print(qlib_path, region)
-        qlib.init(provider_uri=qlib_path, region=region)
+        qlib.init(provider_uri=qlib_path, region=region, kernels=cpu_count(), joblib_backend="threading")
         cls._qlib_initialized = True
 
     def _load_exprs(self, exprs: Union[str, List[str]]) -> pd.DataFrame:
@@ -105,11 +106,11 @@ class StockData:
         df = self._load_exprs(features)
         self.df_bak = df
         # print(df)
-        df = df.stack().unstack(level=1)
-        dates = df.index.levels[0]                                      # type: ignore
-        stock_ids = df.columns
+        df = df.unstack('instrument').copy()
+        dates = df.index
+        stock_ids = df.columns.get_level_values('instrument').unique()
         values = df.values
-        values = values.reshape((-1, len(features), values.shape[-1]))  # type: ignore
+        values = values.reshape((-1, len(features), len(stock_ids)))
         return torch.tensor(values, dtype=torch.float, device=self.device), dates, stock_ids
 
     @property

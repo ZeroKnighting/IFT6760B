@@ -279,7 +279,7 @@ class Rank(UnaryOperator):
     def _apply(self, operand: Tensor) -> Tensor:
         nan_mask = operand.isnan()
         n = (~nan_mask).sum(dim=1, keepdim=True)
-        rank = operand.argsort().argsort() / n
+        rank = operand.argsort(stable=True).argsort() / n
         rank[nan_mask] = torch.nan
         return rank
 
